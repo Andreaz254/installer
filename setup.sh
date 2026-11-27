@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+!/usr/bin/env bash
 #
 # VLESS / VMess / SSH-WebSocket installer behind a Cloudflare Tunnel.
 #
@@ -367,21 +367,45 @@ done
 apt_recover(){
 local n=1
 while (( n <= 3 )); do
-apt-get update && return 0
-apt-get update --fix-missing && return 0
+apt-get update -o Acquire::http::Timeout=15 -o Acquire::Retries=1 && return 0
+apt-get update --fix-missing -o Acquire::http::Timeout=15 -o Acquire::Retries=1 && return 0
 n=$((n+1)); sleep 2
 done
-die "APT update failed after 3 attempts; fix network/repositories and rerun."
+echo "WARNING: apt update reported errors (unreachable mirror?); continuing with the indexes we already have."; return 0
+}
+# Kali/Debian: dynamic modules in modules-enabled can be built for another nginx version
+# (or need a missing library such as libperl); nginx -t then fails before it reads our config.
+# A plain HTTP/WebSocket proxy needs none of them, so they are set aside (backup kept).
+fix_nginx_modules(){
+  local out f bak=/root/nginx-modules-backup
+  out="$(nginx -t 2>&1 || true)"
+  if grep -qE 'module ".*" version [0-9]+ instead of|dlopen\(\) .* failed' <<<"$out"; then
+    echo "nginx: incompatible dynamic modules found; disabling them (backup: $bak)"
+    install -d "$bak"
+    for f in /etc/nginx/modules-enabled/*.conf; do
+      [[ -e "$f" ]] || continue
+      mv -f "$f" "$bak/"
+    done
+  fi
+  return 0
 }
 if ! done_step deps; then
 
 say "Installing dependencies"
 export DEBIAN_FRONTEND=noninteractive
 apt_recover
-if ! apt-get install -y --fix-missing ca-certificates curl unzip nginx python3 python3-pip python3-venv jq iproute2 openssh-server; then
-apt-get update --fix-missing || true
-apt-get install -y --fix-missing ca-certificates curl unzip nginx python3 python3-pip python3-venv jq iproute2 openssh-server \
-|| die "APT install failed. Fix repositories/network and rerun setup.sh."
+missing=()
+for p in ca-certificates curl unzip nginx python3 python3-pip python3-venv jq iproute2 openssh-server; do
+  dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'install ok installed' || missing+=("$p")
+done
+if (( ${#missing[@]} )); then
+  echo "Installing missing packages: ${missing[*]}"
+  if ! apt-get install -y --fix-missing "${missing[@]}"; then
+    apt-get update --fix-missing || true
+    apt-get install -y --fix-missing "${missing[@]}" || die "APT install failed. Fix repositories/network and rerun setup.sh."
+  fi
+else
+  echo "All required packages are already installed."
 fi
 mark_step deps
 fi
@@ -451,9 +475,14 @@ WantedBy=multi-user.target
 EOF
 
 say "Configuring Nginx"
+fix_nginx_modules
 install -d /etc/nginx/sites-enabled
-[[ ! -f "$NGINX_SITE" || -f "${NGINX_SITE}.vpn-setup.bak" ]] || cp -a "$NGINX_SITE" "${NGINX_SITE}.vpn-setup.bak"
-rm -f /etc/nginx/sites-enabled/default /etc/nginx/sites-available/default
+# the backup must NOT live in sites-enabled: nginx includes every file there, so a stale
+# xray.conf.vpn-setup.bak loads a second server block ("conflicting server name _")
+NGINX_BAK=/etc/nginx/xray.conf.vpn-setup.bak
+rm -f /etc/nginx/sites-enabled/*.vpn-setup.bak
+[[ ! -f "$NGINX_SITE" || -f "$NGINX_BAK" ]] || cp -a "$NGINX_SITE" "$NGINX_BAK"
+rm -f /etc/nginx/sites-enabled/default /etc/nginx/sites-available/default /etc/nginx/conf.d/default.conf
 cat > "$NGINX_SITE" <<'EOF'
 map $http_upgrade $connection_upgrade {
 default upgrade;
