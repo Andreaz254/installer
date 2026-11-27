@@ -1,4 +1,4 @@
-!/usr/bin/env bash
+#!/usr/bin/env bash
 #
 # VLESS / VMess / SSH-WebSocket installer behind a Cloudflare Tunnel.
 #
